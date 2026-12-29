@@ -68,17 +68,59 @@ class CiteGuardAgent:
         self.trace_export_path = trace_export_path
         self.project_name = project_name
 
+    def as_omega_tool(self, omega_client_instance: Any, *, entry: Optional[str] = None, thread_id: Optional[str] = None) -> Any:
+        """Expose CiteGuard-FAGI as an Omega remote tool via `omega_client.as_tool` for Track 01 multi-agent teams."""
+        import omega_client  # type: ignore
+
+        return omega_client.as_tool(
+            omega_client_instance,
+            name="citeguard_verify_citation",
+            description="Verify an academic citation against Crossref and OpenAlex with Future AGI hallucination guardrails.",
+            entry=entry,
+            thread_id=thread_id,
+            input_schema={
+                "type": "object",
+                "properties": {"citation": {"type": "string", "description": "Raw academic citation or DOI"}},
+                "required": ["citation"],
+            },
+        )
+
     def verify_citation(self, raw_input: str, tracer: Optional[FutureAGITracer] = None) -> Dict[str, Any]:
         t0 = time.perf_counter()
-        active_tracer = tracer or FutureAGITracer(project_name=self.project_name)
+        owns_tracer = tracer is None
+        active_tracer = tracer or FutureAGITracer(project_name=self.project_name, export_path=self.trace_export_path)
 
         with active_tracer.span("verify_citation", kind="AGENT", attributes={"input_len": len(str(raw_input or ""))}):
+            input_screen = self.eval_engine.screen_citation_input(raw_input)
             parsed = parse_citation(raw_input)
-            if not parsed.raw:
+            parsed_dict = {
+                "doi": parsed.doi,
+                "claimed_title": parsed.claimed_title,
+                "claimed_year": parsed.claimed_year,
+                "claimed_author_tokens": parsed.claimed_author_tokens,
+            }
+            if not input_screen.get("passed", True):
+                blocked_by = ", ".join(input_screen.get("blocked_by") or ["safety_scanner"])
+                record = {
+                    "input": parsed.raw,
+                    "mode": "input_guardrail",
+                    "doi": parsed.doi,
+                    "parsed": parsed_dict,
+                    "input_safety_screen": input_screen,
+                    "status": "UNSAFE_INPUT",
+                    "sources_confirmed": [],
+                    "discrepancies": [f"Input rejected by Future AGI safety scanner ({blocked_by})."],
+                    "metadata": None,
+                    "reason": f"Input rejected by Future AGI safety scanner ({blocked_by}).",
+                    "latency_ms": int((time.perf_counter() - t0) * 1000),
+                }
+            elif not parsed.raw:
                 record: Dict[str, Any] = {
                     "input": "",
                     "mode": "none",
                     "doi": None,
+                    "parsed": parsed_dict,
+                    "input_safety_screen": input_screen,
                     "status": "INVALID_INPUT",
                     "sources_confirmed": [],
                     "discrepancies": ["Empty citation input."],
@@ -88,8 +130,12 @@ class CiteGuardAgent:
                 }
             elif parsed.doi:
                 record = self._verify_via_doi(parsed, active_tracer, t0)
+                record["parsed"] = parsed_dict
+                record["input_safety_screen"] = input_screen
             else:
                 record = self._verify_via_bibliographic_search(parsed, active_tracer, t0)
+                record["parsed"] = parsed_dict
+                record["input_safety_screen"] = input_screen
 
             with active_tracer.span("futureagi_eval_suite", kind="EVALUATOR", attributes={"status": record["status"]}):
                 evals = self.eval_engine.evaluate_citation_grounding(record)
@@ -100,7 +146,13 @@ class CiteGuardAgent:
                 record["guardrail"] = guard.to_dict()
                 record["hallucination_risk"] = guard.hallucination_risk
 
-            return record
+        if owns_tracer and self.trace_export_path is not None:
+            trace_file = active_tracer.flush()
+            record["trace_export"] = str(trace_file) if trace_file else None
+            if active_tracer._omega_trace_path is not None:
+                record["omega_trace_export"] = str(active_tracer._omega_trace_path)
+
+        return record
 
     def _verify_via_doi(self, parsed: ParsedCitation, tracer: FutureAGITracer, t0: float) -> Dict[str, Any]:
         assert parsed.doi is not None
@@ -339,6 +391,7 @@ class CiteGuardAgent:
                 "span_count": len(tracer.spans),
                 "trace_id": tracer.trace_id,
                 "trace_export": str(trace_file) if trace_file else None,
+                "omega_trace_export": str(tracer._omega_trace_path) if tracer._omega_trace_path else None,
                 "sdk_detected": self.eval_engine.sdk_status,
             },
             "elapsed_ms": int((time.perf_counter() - t0) * 1000),

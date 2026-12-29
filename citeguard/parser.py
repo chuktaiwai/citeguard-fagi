@@ -73,8 +73,12 @@ def extract_claimed_title(raw: str) -> Optional[str]:
 
     without_doi = DOI_REGEX.sub(" ", raw)
     without_doi = re.sub(r"https?://\S+", " ", without_doi)
-    # Common academic format: Author (Year). Title. Venue.
-    year_split = re.split(r"\(\s*(?:18|19|20)\d{2}[a-z]?\s*\)\.?\s*", without_doi, maxsplit=1)
+    # Common academic format: Author (Year). Title. Venue. OR Author, Year. Title. Venue.
+    year_split = re.split(
+        r"(?:\(\s*(?:18|19|20)\d{2}[a-z]?\s*\)\.?\s*|(?:,\s*|\b)(?:18|19|20)\d{2}[a-z]?\.\s+)",
+        without_doi,
+        maxsplit=1,
+    )
     if len(year_split) == 2 and len(year_split[1].strip()) >= 12:
         candidate = year_split[1].strip().split(".")[0].strip()
         if len(candidate) >= 12:
@@ -87,8 +91,12 @@ def extract_claimed_title(raw: str) -> Optional[str]:
 def extract_author_tokens(raw: str) -> List[str]:
     without_doi = DOI_REGEX.sub(" ", raw)
     without_doi = re.sub(r"https?://\S+", " ", without_doi)
-    # Take the prefix before the year or first quote/period as likely author string
-    prefix = re.split(r"\(\s*(?:18|19|20)\d{2}|[\"'\u201c]", without_doi, maxsplit=1)[0]
+    # Take the prefix before the year (parenthesized or bare) or first quote as likely author string
+    prefix = re.split(
+        r"\(\s*(?:18|19|20)\d{2}|(?:,\s*|\b)(?:18|19|20)\d{2}[a-z]?\b|[\"'\u201c]",
+        without_doi,
+        maxsplit=1,
+    )[0]
     prefix = prefix.strip()
     if not prefix or len(prefix) > 160:
         return []

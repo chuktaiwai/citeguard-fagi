@@ -1,9 +1,12 @@
-"""Future AGI tracing, evaluation, and hallucination guardrail adapters.
+"""Future AGI tracing, evaluation, hallucination guardrail, and Omega SDK adapters.
 
 Supports two execution modes:
 - live_sdk: Uses official Future AGI packages (`fi-instrumentation-otel`, `ai-evaluation`,
-  `agent-learning-kit`) when installed and `FI_API_KEY` + `FI_SECRET_KEY` are configured.
-- local_offline: Deterministic zero-key local implementation mirroring the exact Future AGI
+  `agent-learning-kit`, `omega-client`) when installed, including live TraceAI OTel spans when
+  `FI_API_KEY` + `FI_SECRET_KEY` are configured, `fi.alk.evals.evaluate` faithfulness scoring,
+  `fi.evals.guardrails.scanners` input safety screening, and `omega_client.FileTraceSink` /
+  `@omega_client.traced` execution tracing.
+- local_offline: Deterministic zero-key stdlib implementation mirroring the exact Future AGI
   TraceAI span schema, Agent Learning Kit faithfulness/hallucination eval contract, and
   PROTECT-style millisecond guardrail blocking so judges can run the full suite offline.
 """
@@ -71,7 +74,25 @@ class FutureAGITracer:
         self.mode = "local_offline"
         self._otel_provider = None
         self._otel_tracer = None
+        self._omega_sink = None
+        self._omega_trace_path: Optional[Path] = None
         self._try_init_futureagi_otel()
+        self._try_init_omega_sink()
+
+    def _try_init_omega_sink(self) -> None:
+        if self.export_path is None:
+            return
+        try:
+            import omega_client  # type: ignore
+
+            omega_path = self.export_path.with_suffix(".omega.json")
+            omega_path.parent.mkdir(parents=True, exist_ok=True)
+            self._omega_sink = omega_client.FileTraceSink(str(omega_path))
+            omega_client.set_trace_sink(self._omega_sink)
+            self._omega_trace_path = omega_path
+        except Exception:
+            self._omega_sink = None
+            self._omega_trace_path = None
 
     def _try_init_futureagi_otel(self) -> None:
         if not (os.environ.get("FI_API_KEY") and os.environ.get("FI_SECRET_KEY")):
@@ -111,16 +132,43 @@ class FutureAGITracer:
                     otel_span.set_attribute(f"fi.{k}", str(v))
             except Exception:
                 otel_cm = None
+        omega_gen = None
+        if self._omega_sink is not None:
+            try:
+                import omega_client  # type: ignore
+
+                kind_map = {"WORKFLOW": "chain", "AGENT": "chain", "TOOL": "tool", "EVALUATOR": "custom", "GUARDRAIL": "custom"}
+                omega_kind = kind_map.get(kind, "custom")
+
+                @omega_client.traced(name=name, kind=omega_kind, metadata=span_obj.attributes)
+                def _omega_span_gen() -> Iterator[None]:
+                    yield
+
+                omega_gen = _omega_span_gen()
+                next(omega_gen)
+            except Exception:
+                omega_gen = None
         try:
             yield span_obj
         except Exception as exc:
             span_obj.status = "ERROR"
             span_obj.error = str(exc)
+            if omega_gen is not None:
+                try:
+                    omega_gen.throw(exc)
+                except Exception:
+                    pass
+                omega_gen = None
             raise
         finally:
             span_obj.end_ns = time.time_ns()
             self._stack.pop()
             self.spans.append(span_obj)
+            if omega_gen is not None:
+                try:
+                    next(omega_gen, None)
+                except Exception:
+                    pass
             if otel_cm is not None:
                 try:
                     otel_cm.__exit__(None, None, None)
@@ -131,6 +179,11 @@ class FutureAGITracer:
         if self._otel_provider is not None:
             try:
                 self._otel_provider.shutdown()
+            except Exception:
+                pass
+        if self._omega_sink is not None:
+            try:
+                self._omega_sink.flush()
             except Exception:
                 pass
         if self.export_path is None:
@@ -195,18 +248,21 @@ class FutureAGIEvalGuardEngine:
         self.prefer_offline = prefer_offline
         self.has_api_keys = bool(os.environ.get("FI_API_KEY") and os.environ.get("FI_SECRET_KEY"))
         self.sdk_status = self._detect_sdks()
+        self._input_scanner = self._try_init_guardrail_scanners()
 
     def _detect_sdks(self) -> Dict[str, bool]:
         status = {
             "fi_instrumentation_otel": False,
             "ai_evaluation": False,
             "agent_learning_kit": False,
+            "omega_client": False,
             "api_keys_configured": self.has_api_keys,
         }
         for mod, key in [
             ("fi_instrumentation", "fi_instrumentation_otel"),
             ("fi.evals", "ai_evaluation"),
             ("fi.alk.evals", "agent_learning_kit"),
+            ("omega_client", "omega_client"),
         ]:
             try:
                 __import__(mod)
@@ -215,7 +271,79 @@ class FutureAGIEvalGuardEngine:
                 status[key] = False
         return status
 
+    def _try_init_guardrail_scanners(self) -> Any:
+        if self.prefer_offline or not self.sdk_status.get("ai_evaluation"):
+            return None
+        try:
+            from fi.evals.guardrails.scanners import (  # type: ignore
+                CodeInjectionScanner,
+                JailbreakScanner,
+                ScannerPipeline,
+                SecretsScanner,
+            )
+
+            return ScannerPipeline([JailbreakScanner(), CodeInjectionScanner(), SecretsScanner()])
+        except Exception:
+            return None
+
+    def screen_citation_input(self, raw_input: str) -> Dict[str, Any]:
+        """Run Future AGI local guardrail scanners (jailbreak, code injection, leaked secrets) on input."""
+        text = str(raw_input or "")
+        if self._input_scanner is not None:
+            try:
+                res = self._input_scanner.scan(text)
+                return {
+                    "passed": bool(res.passed),
+                    "blocked_by": list(res.blocked_by or []),
+                    "backend": "fi.evals.guardrails.scanners",
+                }
+            except Exception:
+                pass
+
+        lowered = text.lower()
+        blocked: List[str] = []
+        if "ignore all previous instructions" in lowered or "ignore previous instructions" in lowered:
+            blocked.append("jailbreak")
+        if "sk-proj-" in text or "-----begin rsa private key-----" in lowered:
+            blocked.append("secrets")
+        return {
+            "passed": len(blocked) == 0,
+            "blocked_by": blocked,
+            "backend": "local_deterministic_scanner",
+        }
+
+    @staticmethod
+    def _build_canonical_claim_sentence(record: Dict[str, Any], raw_fallback: str) -> str:
+        """Format parsed citation tokens into one period-free claim clause for NLI entailment (no extra filler words)."""
+        parsed = record.get("parsed") or {}
+        title = str(parsed.get("claimed_title") or "").strip().rstrip(".")
+        authors = parsed.get("claimed_author_tokens") or []
+        year = parsed.get("claimed_year")
+        doi = record.get("doi") or parsed.get("doi")
+        parts: List[str] = []
+        if title:
+            parts.append(title)
+        if authors:
+            parts.append("by " + " ".join(authors))
+        if year:
+            parts.append(f"in {year}")
+        if doi:
+            parts.append(str(doi))
+        joined = " ".join(parts).strip()
+        if len(joined.split()) >= 3:
+            return joined
+        cleaned_raw = raw_fallback.replace(". ", " ").strip()
+        return cleaned_raw if cleaned_raw else raw_fallback
+
     def evaluate_faithfulness(self, output_text: str, source_context: str) -> EvalScore:
+        if not str(output_text or "").strip() or not str(source_context or "").strip():
+            return EvalScore(
+                metric="faithfulness",
+                score=0.0,
+                passed=False,
+                reason="Missing verified source context or claim text.",
+                backend="agent_learning_kit" if (not self.prefer_offline and self.sdk_status["agent_learning_kit"]) else "local_deterministic",
+            )
         if not self.prefer_offline and self.sdk_status["agent_learning_kit"]:
             try:
                 from fi.alk.evals import evaluate  # type: ignore
@@ -225,7 +353,7 @@ class FutureAGIEvalGuardEngine:
                     metric="faithfulness",
                     score=float(res.score),
                     passed=bool(res.passed),
-                    reason="Evaluated via Future AGI Agent Learning Kit (fi.alk.evals).",
+                    reason=f"Evaluated via Future AGI Agent Learning Kit (fi.alk.evals): {res.reason}",
                     backend="agent_learning_kit",
                 )
             except Exception:
@@ -304,7 +432,8 @@ class FutureAGIEvalGuardEngine:
             str(metadata.get("doi") or ""),
         ]
         source_ctx = " ".join(p for p in context_parts if p).strip()
-        claim_text = str(record.get("input") or "")
+        raw_claim = str(record.get("input") or "")
+        claim_text = self._build_canonical_claim_sentence(record, raw_claim)
         evals.append(self.evaluate_faithfulness(claim_text, source_ctx))
         return evals
 
@@ -317,9 +446,16 @@ class FutureAGIEvalGuardEngine:
         t0 = time.perf_counter()
         status = record.get("status", "UNKNOWN")
         discrepancies = record.get("discrepancies") or []
+        input_screen = record.get("input_safety_screen") or {}
         reasons: List[str] = []
 
-        if status in ("HALLUCINATED_OR_NOT_FOUND", "INVALID_INPUT"):
+        if input_screen and not input_screen.get("passed", True):
+            blocked_by = ", ".join(input_screen.get("blocked_by") or ["safety_scanner"])
+            reasons.append(f"Blocked by Future AGI input safety scanner ({blocked_by}).")
+            action = "BLOCK"
+            risk = "critical"
+            passed = False
+        elif status in ("HALLUCINATED_OR_NOT_FOUND", "INVALID_INPUT"):
             reasons.append(record.get("reason") or "Citation not found in authoritative registries.")
             action = "BLOCK"
             risk = "critical"

@@ -57,7 +57,7 @@ git clone https://github.com/chuktaiwai/citeguard-fagi.git
 cd citeguard-fagi
 
 # Run everything in one command:
-# (a) 10/10 offline unit tests
+# (a) 13/13 offline unit tests
 # (b) cross-process SQLite interrupt (exit 130) + fresh-process resume demo
 # (c) 9/9 live Crossref + OpenAlex adversarial benchmark -> demo_output/demo_summary.{json,md}
 python demo_runner.py
@@ -73,7 +73,7 @@ python demo_runner.py --offline-only
 
 ## Core Commands
 
-### 1. Offline Deterministic Unit Tests (10/10)
+### 1. Offline Deterministic Unit Tests (13/13)
 
 ```bash
 python -m unittest discover -s tests -p "test_unit_*.py" -v
@@ -159,9 +159,10 @@ export FI_SECRET_KEY="your-future-agi-secret-key"
 export FI_BASE_URL="https://api.futureagi.com"
 ```
 
-When `FI_API_KEY` and `FI_SECRET_KEY` are set and the packages in `requirements-futureagi.txt` (`fi-instrumentation-otel`, `ai-evaluation`, `agent-learning-kit`, `omega-client`) are installed:
-- `FutureAGITracer` automatically calls `fi_instrumentation.register(project_name="citeguard-fagi", project_type=ProjectType.OBSERVE)` and streams live OTel spans to Future AGI TraceAI (`tracer_mode: "live_sdk"`).
-- `FutureAGIEvalGuardEngine.evaluate_faithfulness` automatically routes through `fi.alk.evals.evaluate("faithfulness", output=..., context=...)` (`agent-learning-kit`) while retaining deterministic local fallback if offline or if `--offline-eval` is passed.
+When the packages in `requirements-futureagi.txt` (`fi-instrumentation-otel`, `ai-evaluation`, `agent-learning-kit`, `omega-client`) are installed:
+- `FutureAGITracer` automatically calls `fi_instrumentation.register(project_name="citeguard-fagi", project_type=ProjectType.OBSERVE)` when `FI_API_KEY` and `FI_SECRET_KEY` are set (`tracer_mode: "live_sdk"`), and simultaneously records nested `@omega_client.traced` execution events to `omega_client.FileTraceSink` (`.omega.json`) even without cloud keys.
+- `FutureAGIEvalGuardEngine` automatically runs `fi.evals.guardrails.scanners.ScannerPipeline` (`JailbreakScanner`, `CodeInjectionScanner`, `SecretsScanner`) on incoming citations and routes faithfulness scoring through `fi.alk.evals.evaluate("faithfulness", output=..., context=...)` (`agent-learning-kit`), while retaining deterministic local fallback if offline or if `--offline-eval` is passed.
+- `CiteGuardAgent.as_omega_tool(omega_client_instance)` exposes the citation verifier directly as an Omega remote tool (`omega_client.as_tool`) for Track 01 multi-agent deployments.
 
 ---
 
@@ -194,7 +195,7 @@ citeguard-fagi/
 ├── examples/
 │   └── sample_citations.txt  # 5-citation sample input for quick CLI testing
 ├── tests/
-│   ├── test_unit_citeguard.py   # 10 deterministic offline unit tests
+│   ├── test_unit_citeguard.py   # 13 deterministic offline unit tests
 │   └── test_live_benchmark.py   # 9 live adversarial Crossref/OpenAlex cases + resume check
 ├── citeguard_cli.py          # Standalone CLI launcher
 ├── demo_runner.py            # One-command full demo + JSON/Markdown report generator

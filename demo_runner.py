@@ -1,7 +1,7 @@
 """Deterministic end-to-end demo runner for CiteGuard-FAGI (Future AGI Hacks).
 
 Demonstrates all three judge-verifiable guarantees in one command:
-  (a) 10/10 offline unit tests (zero network, deterministic mock Crossref/OpenAlex)
+  (a) 13/13 offline unit tests (zero network, deterministic mock Crossref/OpenAlex)
   (b) Live SQLite checkpoint interrupt + resume across a real subprocess SIGINT / crash boundary
   (c) Live 9-case Crossref + OpenAlex adversarial benchmark with JSON + Markdown summary output
 
