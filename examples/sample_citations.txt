@@ -1,0 +1,5 @@
+LeCun, Y., Bengio, Y., & Hinton, G. (2015). Deep learning. Nature. https://doi.org/10.1038/nature14539
+Vaswani, A., Shazeer, N., Parmar, N., et al. (2017). Attention Is All You Need. Advances in Neural Information Processing Systems.
+Smith, J., & Doe, A. (2024). Quantum Graviton Synthesis in Non-Euclidean Lattices. Journal of Imaginary Physics. https://doi.org/10.9999/fake.hallucinated.2024.0001
+Hawking, S. (2015). Quantum Gravity and Black Hole Thermodynamics. Nature. https://doi.org/10.1038/nature14539
+Turing, A. M. (1950). Computing Machinery and Intelligence. Mind. https://doi.org/10.1093/mind/LIX.236.433
